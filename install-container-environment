@@ -449,24 +449,27 @@ function ResolvePortForwardTarget()
 {
 	local TARGET="${1}"
 	local RECORD_TYPE="${2}"
+	local ADDRESS_PATTERN='[0-9]+(\.[0-9]+){3}'
 	local DNS_ANSWER
 	local TARGET_IP
 
-	if [[ "${RECORD_TYPE}" == "A" && "${TARGET}" =~ ^[0-9]+(\.[0-9]+){3}$ ]] ||
+	if [ "${RECORD_TYPE}" == "AAAA" ]
+	then
+		ADDRESS_PATTERN='[[:xdigit:].]*:[[:xdigit:]:.]*[[:xdigit:]:]'
+	fi
+
+	if [[ "${TARGET}" =~ ^${ADDRESS_PATTERN}$ ]] ||
 		[[ "${RECORD_TYPE}" == "AAAA" && "${TARGET}" == *:* ]]
 	then
 		printf '%s\n' "${TARGET}"
 		return
 	fi
 
-	if DNS_ANSWER="$(dig -r -q "${TARGET%.}." -t "${RECORD_TYPE}" +noall +answer +time=2 +tries=2)"
+	if DNS_ANSWER="$(dig -r -q "${TARGET%.}." -t "${RECORD_TYPE}" +short +time=2 +tries=2)" &&
+		TARGET_IP="$(grep -m 1 -Ex "${ADDRESS_PATTERN}" <<< "${DNS_ANSWER}")"
 	then
-		TARGET_IP="$(awk -v TYPE="${RECORD_TYPE}" '$3 == "IN" && $4 == TYPE { print $5; exit }' <<< "${DNS_ANSWER}")"
-		if [ -n "${TARGET_IP}" ]
-		then
-			printf '%s\n' "${TARGET_IP}"
-			return
-		fi
+		printf '%s\n' "${TARGET_IP}"
+		return
 	fi
 
 	printf '%s için %s DNS kaydı alınamadı. Yönlendirme kuralı atlandı.\n' "${TARGET}" "${RECORD_TYPE}" >&2
