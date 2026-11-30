@@ -444,6 +444,34 @@ fi
 [ -z "${WAN_IP}" ] && WAN_IP="$(ip -4 addr show "${WAN_IF}" | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | grep -v ^127 | head -n 1)"
 [ -z "${WAN_IP6}" ] && WAN_IP6="$(ip -6 addr show "${WAN_IF}" | grep "scope global" | grep -oP '(?<=inet6\s)[a-fA-F0-9:]+' | head -n 1)"
 
+function ResolvePortForwardTarget()
+{
+	local TARGET="${1}"
+	local RECORD_TYPE="${2}"
+	local DNS_ANSWER
+	local TARGET_IP
+
+	if [[ "${RECORD_TYPE}" == "A" && "${TARGET}" =~ ^[0-9]+(\.[0-9]+){3}$ ]] ||
+		[[ "${RECORD_TYPE}" == "AAAA" && "${TARGET}" == *:* ]]
+	then
+		printf '%s\n' "${TARGET}"
+		return
+	fi
+
+	if DNS_ANSWER="$(dig -r -q "${TARGET%.}." -t "${RECORD_TYPE}" +noall +answer +time=2 +tries=2)"
+	then
+		TARGET_IP="$(awk -v TYPE="${RECORD_TYPE}" '$3 == "IN" && $4 == TYPE { print $5; exit }' <<< "${DNS_ANSWER}")"
+		if [ -n "${TARGET_IP}" ]
+		then
+			printf '%s\n' "${TARGET_IP}"
+			return
+		fi
+	fi
+
+	printf '%s için %s DNS kaydı alınamadı. Yönlendirme kuralı atlandı.\n' "${TARGET}" "${RECORD_TYPE}" >&2
+	return 1
+}
+
 if [ "${LXC_USE_NFT}" == "true" ]
 then
 	# IPv4 Yönlendirme İşlevi
@@ -451,8 +479,10 @@ then
 	{
 		local PROTO="${1}"
 		local PORT="${2}"
-		local TARGET_IP="${3}"
 		local TARGET_PORT="${4:-${PORT}}"
+		local TARGET_IP
+
+		TARGET_IP="$(ResolvePortForwardTarget "${3}" A)" || return 0
 
 		nft add rule ip nat prerouting iif "${WAN_IF}" "${PROTO}" dport "${PORT}" dnat to "${TARGET_IP}:${TARGET_PORT}"
 		nft add rule ip nat prerouting iif "${LXC_BRIDGE}" ip daddr "${WAN_IP}" "${PROTO}" dport "${PORT}" dnat to "${TARGET_IP}:${TARGET_PORT}"
@@ -464,8 +494,10 @@ then
 	{
 		local PROTO="${1}"
 		local PORT="${2}"
-		local TARGET_IP6="${3}"
 		local TARGET_PORT="${4:-${PORT}}"
+		local TARGET_IP6
+
+		TARGET_IP6="$(ResolvePortForwardTarget "${3}" AAAA)" || return 0
 
 		# Dış ağdan (WAN) gelen yönlendirmeler
 		nft add rule ip6 nat prerouting iif "${WAN_IF}" "${PROTO}" dport "${PORT}" dnat to "[${TARGET_IP6}]:${TARGET_PORT}"
@@ -530,8 +562,10 @@ else
 	{
 		local PROTO="${1}"
 		local PORT="${2}"
-		local TARGET_IP="${3}"
 		local TARGET_PORT="${4:-${PORT}}"
+		local TARGET_IP
+
+		TARGET_IP="$(ResolvePortForwardTarget "${3}" A)" || return 0
 
 		# Dış ağdan (WAN) ve iç ağdan (LXC) dış IP'ye gelen yönlendirmeler
 		iptables -t nat -A PREROUTING -d "${WAN_IP}" -p "${PROTO}" --dport "${PORT}" -j DNAT --to-destination "${TARGET_IP}:${TARGET_PORT}"
@@ -545,8 +579,10 @@ else
 	{
 		local PROTO="${1}"
 		local PORT="${2}"
-		local TARGET_IP6="${3}"
 		local TARGET_PORT="${4:-${PORT}}"
+		local TARGET_IP6
+
+		TARGET_IP6="$(ResolvePortForwardTarget "${3}" AAAA)" || return 0
 
 		# Eğer WAN_IP6 tanımlıysa net IP üzerinden yönlendir
 		if [ -n "${WAN_IP6}" ]
@@ -642,8 +678,10 @@ then
 #####################
 # Kullanım (USAGE)
 #####################
-# AddPortForward  <PROTOCOL> <WAN_PORT> <CONTAINER_IPv4> [<CONTAINER_PORT>]
-# AddPortForward6 <PROTOCOL> <WAN_PORT> <CONTAINER_IPv6> [<CONTAINER_PORT>]
+# AddPortForward  <PROTOCOL> <WAN_PORT> <CONTAINER_IPv4_OR_FQDN> [<CONTAINER_PORT>]
+# AddPortForward6 <PROTOCOL> <WAN_PORT> <CONTAINER_IPv6_OR_FQDN> [<CONTAINER_PORT>]
+# FQDN için öntanımlı DNS sunucusundan dönen ilk A veya AAAA adresi kullanılır.
+# İlgili DNS kaydı alınamazsa kural atlanır.
 
 #####################
 # Örnekler (Examples)
@@ -653,12 +691,14 @@ then
 #AddPortForward tcp 443 10.0.3.20
 #AddPortForward udp 53 10.0.3.40
 #AddPortForward tcp 10443 10.0.3.30 443
+#AddPortForward tcp 10443 container.example.com 443
 
 # IPv6
 #AddPortForward6 tcp 80 fc42:5009:ba4b:5ab0::20
 #AddPortForward6 tcp 443 fc42:5009:ba4b:5ab0::20
 #AddPortForward6 udp 53 fc42:5009:ba4b:5ab0::40
 #AddPortForward6 tcp 10443 fc42:5009:ba4b:5ab0::30 443
+#AddPortForward6 tcp 10443 container.example.com 443
 NETWORK_RULES
 fi
 
