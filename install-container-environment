@@ -351,6 +351,7 @@ then
 	cat > "/etc/lxc/dnsmasq.conf" << \DNSMASQ
 no-negcache
 cache-size=0
+dhcp-range=fc42:5009:ba4b:5ab0::,ra-names,64
 
 # Örnek DNS kaydı
 #address=/example.com/10.0.3.200
