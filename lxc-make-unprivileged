@@ -40,8 +40,6 @@ declare -A MSG_EN=(
 	[no_free_slice]="no free UID/GID slice found"
 	[subid_missing]="%s does not delegate %s-%s to root"
 	[slice_assigned]="%s → UID/GID %s-%s"
-	[mounts_warning]="host bind mounts found. Without idmap they appear as nobody:nogroup inside;
-with idmap=container the container root can write to the host files as root (use ro):"
 	[error]="ERROR"
 	[warning]="WARNING"
 )
@@ -57,8 +55,6 @@ declare -A MSG_TR=(
 	[no_free_slice]="boş UID/GID dilimi bulunamadı"
 	[subid_missing]="%s, root için %s-%s aralığını kapsamıyor"
 	[slice_assigned]="%s → UID/GID %s-%s"
-	[mounts_warning]="host'tan bağlamalar var. idmap'siz olanlar içeride nobody:nogroup görünür;
-idmap=container eklerseniz içerideki root host'taki dosyalara root gibi yazabilir (ro kullanın):"
 	[error]="HATA"
 	[warning]="UYARI"
 )
@@ -209,6 +205,54 @@ function SubidCovers()
 		}' "${FILE}"
 }
 
+# Adds idmap=container,nosuid,nodev to the bind mount entries of a config.
+# Options already set (idmap=..., suid/nosuid, dev/nodev) are left as they are.
+# Sources under /dev, /proc and /sys are skipped: device nodes need "dev" and
+# idmapped mounts do not apply to them.
+# Arguments: config file.
+function UpdateMountEntries()
+{
+	local CONF="$1"
+	local TMP_CONF
+
+	TMP_CONF="$(mktemp "${CONF}.XXXXXX")"
+	awk '
+		/^[[:space:]]*lxc\.mount\.entry[[:space:]]*=/ {
+			value = $0
+			sub(/^[^=]*=[[:space:]]*/, "", value)
+			sub(/[[:space:]]+$/, "", value)
+			n = split(value, field, /[[:space:]]+/)
+			if (n >= 4 && field[4] ~ /(^|,)r?bind(,|$)/ && field[1] !~ /^\/(dev|proc|sys)(\/|$)/) {
+				options = field[4]
+				if (options !~ /(^|,)idmap=/) {
+					options = options ",idmap=container"
+				}
+				if (options !~ /(^|,)(no)?suid(,|$)/) {
+					options = options ",nosuid"
+				}
+				if (options !~ /(^|,)(no)?dev(,|$)/) {
+					options = options ",nodev"
+				}
+				if (options != field[4]) {
+					field[4] = options
+					line = "lxc.mount.entry = " field[1]
+					for (i = 2; i <= n; i++) {
+						line = line " " field[i]
+					}
+					print line
+					next
+				}
+			}
+		}
+		{
+			print
+		}' "${CONF}" >"${TMP_CONF}"
+
+	# Rewrites in place, so the file keeps its owner and mode.
+	cat "${TMP_CONF}" >"${CONF}"
+	rm -f "${TMP_CONF}"
+}
+
 # ------------------------------------------------------------------------------
 # Main
 # ------------------------------------------------------------------------------
@@ -276,6 +320,7 @@ function Main()
 		-e "/^${CONF_MARKER}/d" \
 		-e '/^# Ayrıcalıksız: idmapped rootfs/d' \
 		"${CONF}"
+	UpdateMountEntries "${CONF}"
 	cat >>"${CONF}" <<EOF
 ${CONF_MARKER} (on-disk ownership is unchanged)
 lxc.include = /usr/share/lxc/config/userns.conf
@@ -287,11 +332,6 @@ EOF
 	flock -u 9
 
 	Msg slice_assigned "${NAME}" "${BASE}" "${LAST}"
-	if grep -q '^[[:space:]]*lxc\.mount\.entry' "${CONF}"
-	then
-		Warn mounts_warning
-		grep '^[[:space:]]*lxc\.mount\.entry' "${CONF}" >&2
-	fi
 }
 
 Main "$@"
