@@ -1,0 +1,297 @@
+#!/bin/bash
+#
+# Makes an existing, stopped LXC container unprivileged with an idmapped rootfs.
+# The rootfs stays owned by UID/GID 0 on disk; the container gets its own
+# UID/GID slice from the range delegated to root in /etc/subuid and /etc/subgid.
+#
+# Must be run!
+# usermod --add-subuids 100000000-1879048191 --add-subgids 100000000-1879048191 root
+#
+# Usage:
+#	lxc-make-unprivileged <name>
+#
+# Environment:
+#	LXC_MANAGER_LANG  message language (tr|en), overrides LC_ALL/LC_MESSAGES/LANG
+#	LXCPATH           container directory (default: lxc-config lxc.lxcpath)
+#	SLICE_BASE        first UID/GID of the first slice (default: 100000000)
+
+set -euo pipefail
+
+readonly SLICE_SIZE="65536"
+readonly SLICE_BASE="${SLICE_BASE:-100000000}"
+# Shared with lxc-manager, so both scripts never hand out the same slice.
+readonly LOCK_FILE="/run/lock/lxc-manager.lock"
+readonly CONF_MARKER="# Unprivileged: idmapped rootfs"
+readonly PROG="${0##*/}"
+
+LXCPATH="${LXCPATH:-}"
+
+# ------------------------------------------------------------------------------
+# Messages
+# ------------------------------------------------------------------------------
+declare -A MSG_EN=(
+	[usage]="Usage: ${PROG} <name>   (make an existing container unprivileged)"
+	[not_root]="run as root"
+	[conf_missing]="%s not found"
+	[running]="%s is running, stop it first: lxc-stop -n %s"
+	[rootfs_options]="%s already has another lxc.rootfs.options ('%s'); merge it by hand"
+	[rootfs_shifted]="%s is owned by UID %s; it looks shifted on disk, idmap=container would shift it twice"
+	[rootfs_not_dir]="rootfs is not directory based, ownership check skipped"
+	[no_free_slice]="no free UID/GID slice found"
+	[subid_missing]="%s does not delegate %s-%s to root"
+	[slice_assigned]="%s → UID/GID %s-%s"
+	[mounts_warning]="host bind mounts found. Without idmap they appear as nobody:nogroup inside;
+with idmap=container the container root can write to the host files as root (use ro):"
+	[error]="ERROR"
+	[warning]="WARNING"
+)
+
+declare -A MSG_TR=(
+	[usage]="Kullanım: ${PROG} <ad>   (var olan kapsayıcıyı ayrıcalıksız yap)"
+	[not_root]="root olarak çalıştırın"
+	[conf_missing]="%s bulunamadı"
+	[running]="%s çalışıyor, önce durdurun: lxc-stop -n %s"
+	[rootfs_options]="%s içinde başka bir lxc.rootfs.options var ('%s'); elle birleştirin"
+	[rootfs_shifted]="%s sahibi UID %s; diskte kaydırılmış görünüyor, idmap=container çift kaydırır"
+	[rootfs_not_dir]="rootfs dizin tabanlı değil, sahiplik denetimi atlandı"
+	[no_free_slice]="boş UID/GID dilimi bulunamadı"
+	[subid_missing]="%s, root için %s-%s aralığını kapsamıyor"
+	[slice_assigned]="%s → UID/GID %s-%s"
+	[mounts_warning]="host'tan bağlamalar var. idmap'siz olanlar içeride nobody:nogroup görünür;
+idmap=container eklerseniz içerideki root host'taki dosyalara root gibi yazabilir (ro kullanın):"
+	[error]="HATA"
+	[warning]="UYARI"
+)
+
+# Picks the message language: LXC_MANAGER_LANG > LC_ALL > LC_MESSAGES > LANG.
+# Outputs "tr" or "en".
+function DetectLanguage()
+{
+	local LOCALE="${LXC_MANAGER_LANG:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}"
+
+	case "${LOCALE}" in
+		tr*)
+			echo "tr"
+			;;
+		*)
+			echo "en"
+			;;
+	esac
+}
+
+LANGUAGE_CODE="$(DetectLanguage)"
+readonly LANGUAGE_CODE
+
+# Prints a translated message formatted with printf.
+# Arguments: message key, then the format arguments.
+function Msg()
+{
+	local KEY="$1"
+	local FORMAT
+
+	shift
+	if [[ "${LANGUAGE_CODE}" == "tr" ]]
+	then
+		FORMAT="${MSG_TR[${KEY}]}"
+	else
+		FORMAT="${MSG_EN[${KEY}]}"
+	fi
+
+	# shellcheck disable=SC2059  # Formats come from the catalogs above.
+	printf "${FORMAT}\n" "$@"
+}
+
+function Die()
+{
+	printf "%s: %s\n" "$(Msg error)" "$(Msg "$@")" >&2
+	exit 1
+}
+
+function Warn()
+{
+	printf "%s: %s\n" "$(Msg warning)" "$(Msg "$@")" >&2
+}
+
+function Usage()
+{
+	Msg usage >&2
+	exit 2
+}
+
+# ------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------
+
+# Prints the value of the first matching key in a container config.
+# Arguments: config file, key (e.g. lxc.rootfs.path).
+function ConfValue()
+{
+	local CONF="$1"
+	local KEY="${2//./\\.}"
+
+	sed -n "s/^[[:space:]]*${KEY}[[:space:]]*=[[:space:]]*//p" "${CONF}" | head -n 1
+}
+
+# Prints the local rootfs path for directory based storage, nothing otherwise.
+# Arguments: config file.
+function RootfsPath()
+{
+	local ROOTFS
+
+	ROOTFS="$(ConfValue "$1" lxc.rootfs.path)"
+	ROOTFS="${ROOTFS#dir:}"
+	ROOTFS="${ROOTFS#btrfs:}"
+	if [[ "${ROOTFS}" == /* ]]
+	then
+		echo "${ROOTFS}"
+	fi
+}
+
+# Prints the "base count" UID slices used by all containers except one.
+# Arguments: container name to exclude.
+function UsedSlices()
+{
+	local EXCLUDE="$1"
+	local CONF
+	local NAME
+
+	for CONF in "${LXCPATH}"/*/config
+	do
+		[[ -f "${CONF}" ]] || continue
+		NAME="$(basename "$(dirname "${CONF}")")"
+		[[ "${NAME}" == "${EXCLUDE}" ]] && continue
+		sed -n 's/^[[:space:]]*lxc\.idmap[[:space:]]*=[[:space:]]*u[[:space:]]\+0[[:space:]]\+\([0-9]\+\)[[:space:]]\+\([0-9]\+\).*/\1 \2/p' \
+			"${CONF}"
+	done
+}
+
+# Prints the first slice from SLICE_BASE that overlaps no used slice.
+# Arguments: container name to exclude.
+function FindFreeSlice()
+{
+	UsedSlices "$1" | awk -v base="${SLICE_BASE}" -v size="${SLICE_SIZE}" '
+		{
+			start[NR] = $1
+			count[NR] = $2
+		}
+		END {
+			for (a = base; a + size <= 4294967295; a += size) {
+				free = 1
+				for (i = 1; i <= NR; i++) {
+					if (a < start[i] + count[i] && start[i] < a + size) {
+						free = 0
+						break
+					}
+				}
+				if (free) {
+					print a
+					exit 0
+				}
+			}
+			exit 1
+		}'
+}
+
+# Succeeds if a subordinate ID file delegates [base, base+SLICE_SIZE) to root.
+# Arguments: file (/etc/subuid or /etc/subgid), slice base.
+function SubidCovers()
+{
+	local FILE="$1"
+	local BASE="$2"
+
+	[[ -f "${FILE}" ]] || return 1
+	awk -F: -v base="${BASE}" -v size="${SLICE_SIZE}" '
+		$1 == "root" && base >= $2 && base + size <= $2 + $3 {
+			ok = 1
+		}
+		END {
+			exit !ok
+		}' "${FILE}"
+}
+
+# ------------------------------------------------------------------------------
+# Main
+# ------------------------------------------------------------------------------
+function Main()
+{
+	local NAME
+	local CONF
+	local ROOTFS
+	local OWNER
+	local OLD_OPTIONS
+	local BASE
+	local LAST
+
+	case "${1:-}" in
+		-h | --help)
+			Msg usage
+			exit 0
+			;;
+	esac
+	(($# == 1)) || Usage
+	[[ "$(id -u)" == "0" ]] || Die not_root
+
+	if [[ -z "${LXCPATH}" ]]
+	then
+		LXCPATH="$(lxc-config lxc.lxcpath)"
+	fi
+	readonly LXCPATH
+
+	NAME="$1"
+	CONF="${LXCPATH}/${NAME}/config"
+
+	[[ -f "${CONF}" ]] || Die conf_missing "${CONF}"
+	[[ "$(lxc-info -n "${NAME}" -sH)" == "STOPPED" ]] || Die running "${NAME}" "${NAME}"
+
+	OLD_OPTIONS="$(ConfValue "${CONF}" lxc.rootfs.options)"
+	if [[ -n "${OLD_OPTIONS}" && "${OLD_OPTIONS}" != "idmap=container" ]]
+	then
+		Die rootfs_options "${CONF}" "${OLD_OPTIONS}"
+	fi
+
+	ROOTFS="$(RootfsPath "${CONF}")"
+	if [[ -n "${ROOTFS}" ]]
+	then
+		OWNER="$(stat -c %u "${ROOTFS}")"
+		[[ "${OWNER}" == "0" ]] || Die rootfs_shifted "${ROOTFS}" "${OWNER}"
+	else
+		Warn rootfs_not_dir
+	fi
+
+	# Picking the slice and writing the config share one lock, so concurrent
+	# runs cannot take the same slice.
+	exec 9>"${LOCK_FILE}"
+	flock 9
+
+	BASE="$(FindFreeSlice "${NAME}")" || Die no_free_slice
+	LAST="$((BASE + SLICE_SIZE - 1))"
+	SubidCovers /etc/subuid "${BASE}" || Die subid_missing /etc/subuid "${BASE}" "${LAST}"
+	SubidCovers /etc/subgid "${BASE}" || Die subid_missing /etc/subgid "${BASE}" "${LAST}"
+
+	cp -a "${CONF}" "${CONF}.bak-$(date +%F_%H-%M-%S)"
+	sed -i \
+		-e '/^[[:space:]]*lxc\.idmap[[:space:]]*=/d' \
+		-e '/^[[:space:]]*lxc\.rootfs\.options[[:space:]]*=/d' \
+		-e '/^[[:space:]]*lxc\.include[[:space:]]*=.*\/userns\.conf[[:space:]]*$/d' \
+		-e "/^${CONF_MARKER}/d" \
+		-e '/^# Ayrıcalıksız: idmapped rootfs/d' \
+		"${CONF}"
+	cat >>"${CONF}" <<EOF
+${CONF_MARKER} (on-disk ownership is unchanged)
+lxc.include = /usr/share/lxc/config/userns.conf
+lxc.idmap = u 0 ${BASE} ${SLICE_SIZE}
+lxc.idmap = g 0 ${BASE} ${SLICE_SIZE}
+lxc.rootfs.options = idmap=container
+EOF
+
+	flock -u 9
+
+	Msg slice_assigned "${NAME}" "${BASE}" "${LAST}"
+	if grep -q '^[[:space:]]*lxc\.mount\.entry' "${CONF}"
+	then
+		Warn mounts_warning
+		grep '^[[:space:]]*lxc\.mount\.entry' "${CONF}" >&2
+	fi
+}
+
+Main "$@"
