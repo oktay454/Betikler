@@ -1075,6 +1075,7 @@ Main "$@"
 LXC_MAKE_UNPRIVILEGED
 chmod +x "/usr/local/sbin/lxc-make-unprivileged" 
 usermod --add-subuids 100000000-1879048191 --add-subgids 100000000-1879048191 root
+chmod 0711 "/var/lib/lxc/"
 
 ##########################################################################################
 # Kapsayıcının kurulum aşamaları
